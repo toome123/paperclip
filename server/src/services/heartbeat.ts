@@ -68,6 +68,7 @@ const DETACHED_PROCESS_ERROR_CODE = "process_detached";
 const startLocksByAgent = new Map<string, Promise<void>>();
 const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
 const MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS = 10 * 60 * 1000;
+const TASKLESS_TIMER_SESSION_GUARD_DEFAULT_MAX_RAW_INPUT_TOKENS = 100_000_000;
 const execFile = promisify(execFileCallback);
 const SESSIONED_LOCAL_ADAPTERS = new Set([
   "claude_local",
@@ -622,6 +623,55 @@ function deriveTaskKey(
   );
 }
 
+export function isTasklessTimerWakeWithoutTaskScope(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+) {
+  if (!contextSnapshot) return false;
+
+  const wakeSource = readNonEmptyString(contextSnapshot.wakeSource);
+  const wakeReason = readNonEmptyString(contextSnapshot.wakeReason);
+  const isTimerWake = wakeSource === "timer" || wakeReason === "heartbeat_timer";
+  if (!isTimerWake) return false;
+
+  if (deriveTaskKey(contextSnapshot, null)) return false;
+  if (
+    readNonEmptyString(contextSnapshot.commentId) ||
+    readNonEmptyString(contextSnapshot.wakeCommentId)
+  ) {
+    return false;
+  }
+  if (
+    readNonEmptyString(contextSnapshot.approvalId) ||
+    readNonEmptyString(contextSnapshot.approvalStatus)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveTasklessTimerSessionGuardMaxRawInputTokens(
+  agent: typeof agents.$inferSelect,
+  contextSnapshot: Record<string, unknown> | null | undefined,
+) {
+  if (agent.adapterType !== "codex_local") return 0;
+  if (!isTasklessTimerWakeWithoutTaskScope(contextSnapshot)) return 0;
+
+  const runtime = parseObject(agent.runtimeConfig);
+  const heartbeat = parseObject(runtime.heartbeat);
+  const guard = parseObject(heartbeat.tasklessTimerSessionGuard);
+  const enabled = asBoolean(guard.enabled, true);
+  if (!enabled) return 0;
+
+  const parsedMaxRawInputTokens = Math.floor(
+    asNumber(
+      guard.maxRawInputTokens,
+      TASKLESS_TIMER_SESSION_GUARD_DEFAULT_MAX_RAW_INPUT_TOKENS,
+    ),
+  );
+  if (!Number.isFinite(parsedMaxRawInputTokens)) return 0;
+  return Math.max(0, parsedMaxRawInputTokens);
+}
+
 export function shouldResetTaskSessionForWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
@@ -972,8 +1022,9 @@ export function heartbeatService(db: Db) {
     agent: typeof agents.$inferSelect;
     sessionId: string | null;
     issueId: string | null;
+    contextSnapshot: Record<string, unknown> | null | undefined;
   }): Promise<SessionCompactionDecision> {
-    const { agent, sessionId, issueId } = input;
+    const { agent, sessionId, issueId, contextSnapshot } = input;
     if (!sessionId) {
       return {
         rotate: false,
@@ -984,7 +1035,12 @@ export function heartbeatService(db: Db) {
     }
 
     const policy = parseSessionCompactionPolicy(agent);
-    if (!policy.enabled || !hasSessionCompactionThresholds(policy)) {
+    const sessionGuardMaxRawInputTokens = resolveTasklessTimerSessionGuardMaxRawInputTokens(
+      agent,
+      contextSnapshot,
+    );
+    const hasPolicyThresholds = policy.enabled && hasSessionCompactionThresholds(policy);
+    if (!hasPolicyThresholds && sessionGuardMaxRawInputTokens <= 0) {
       return {
         rotate: false,
         reason: null,
@@ -1031,9 +1087,10 @@ export function heartbeatService(db: Db) {
         : 0;
 
     let reason: string | null = null;
-    if (policy.maxSessionRuns > 0 && runs.length > policy.maxSessionRuns) {
+    if (hasPolicyThresholds && policy.maxSessionRuns > 0 && runs.length > policy.maxSessionRuns) {
       reason = `session exceeded ${policy.maxSessionRuns} runs`;
     } else if (
+      hasPolicyThresholds &&
       policy.maxRawInputTokens > 0 &&
       latestRawUsage &&
       latestRawUsage.inputTokens >= policy.maxRawInputTokens
@@ -1041,8 +1098,20 @@ export function heartbeatService(db: Db) {
       reason =
         `session raw input reached ${formatCount(latestRawUsage.inputTokens)} tokens ` +
         `(threshold ${formatCount(policy.maxRawInputTokens)})`;
-    } else if (policy.maxSessionAgeHours > 0 && sessionAgeHours >= policy.maxSessionAgeHours) {
+    } else if (
+      hasPolicyThresholds &&
+      policy.maxSessionAgeHours > 0 &&
+      sessionAgeHours >= policy.maxSessionAgeHours
+    ) {
       reason = `session age reached ${Math.floor(sessionAgeHours)} hours`;
+    } else if (
+      sessionGuardMaxRawInputTokens > 0 &&
+      latestRawUsage &&
+      latestRawUsage.inputTokens >= sessionGuardMaxRawInputTokens
+    ) {
+      reason =
+        "taskless timer wake resumed an oversized session " +
+        `(${formatCount(latestRawUsage.inputTokens)} raw input tokens, guard ${formatCount(sessionGuardMaxRawInputTokens)})`;
     }
 
     if (!reason || !latestRun) {
@@ -2421,6 +2490,7 @@ export function heartbeatService(db: Db) {
       agent,
       sessionId: previousSessionDisplayId ?? runtimeSessionIdForAdapter,
       issueId,
+      contextSnapshot: context,
     });
     if (sessionCompaction.rotate) {
       context.paperclipSessionHandoffMarkdown = sessionCompaction.handoffMarkdown;

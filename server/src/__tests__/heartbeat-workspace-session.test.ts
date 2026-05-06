@@ -7,8 +7,10 @@ import {
   buildRealizedExecutionWorkspaceFromPersisted,
   buildExplicitResumeSessionOverride,
   formatRuntimeWorkspaceWarningLog,
+  isTasklessTimerWakeWithoutTaskScope,
   prioritizeProjectWorkspaceCandidatesForRun,
   parseSessionCompactionPolicy,
+  resolveTasklessTimerSessionGuardMaxRawInputTokens,
   resolveRuntimeSessionParamsForWorkspace,
   stripWorkspaceRuntimeFromExecutionRunConfig,
   shouldResetTaskSessionForWake,
@@ -325,6 +327,85 @@ describe("shouldResetTaskSessionForWake", () => {
         wakeTriggerDetail: "callback",
       }),
     ).toBe(false);
+  });
+});
+
+describe("taskless timer session guard", () => {
+  it("detects taskless timer wakes", () => {
+    expect(
+      isTasklessTimerWakeWithoutTaskScope({
+        wakeReason: "heartbeat_timer",
+        wakeSource: "timer",
+      }),
+    ).toBe(true);
+  });
+
+  it("does not treat issue-scoped timer wakes as taskless", () => {
+    expect(
+      isTasklessTimerWakeWithoutTaskScope({
+        wakeReason: "heartbeat_timer",
+        wakeSource: "timer",
+        issueId: "issue-1",
+      }),
+    ).toBe(false);
+  });
+
+  it("uses the default Codex guard threshold for taskless timer wakes", () => {
+    expect(
+      resolveTasklessTimerSessionGuardMaxRawInputTokens(
+        buildAgent("codex_local"),
+        {
+          wakeReason: "heartbeat_timer",
+          wakeSource: "timer",
+        },
+      ),
+    ).toBe(100_000_000);
+  });
+
+  it("respects explicit guard overrides and disablement", () => {
+    expect(
+      resolveTasklessTimerSessionGuardMaxRawInputTokens(
+        buildAgent("codex_local", {
+          heartbeat: {
+            tasklessTimerSessionGuard: {
+              maxRawInputTokens: 25_000_000,
+            },
+          },
+        }),
+        {
+          wakeReason: "heartbeat_timer",
+          wakeSource: "timer",
+        },
+      ),
+    ).toBe(25_000_000);
+
+    expect(
+      resolveTasklessTimerSessionGuardMaxRawInputTokens(
+        buildAgent("codex_local", {
+          heartbeat: {
+            tasklessTimerSessionGuard: {
+              enabled: false,
+            },
+          },
+        }),
+        {
+          wakeReason: "heartbeat_timer",
+          wakeSource: "timer",
+        },
+      ),
+    ).toBe(0);
+  });
+
+  it("does not apply the guard to non-Codex adapters", () => {
+    expect(
+      resolveTasklessTimerSessionGuardMaxRawInputTokens(
+        buildAgent("cursor"),
+        {
+          wakeReason: "heartbeat_timer",
+          wakeSource: "timer",
+        },
+      ),
+    ).toBe(0);
   });
 });
 
