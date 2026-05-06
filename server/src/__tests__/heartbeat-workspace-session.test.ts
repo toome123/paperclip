@@ -362,6 +362,20 @@ describe("taskless timer session guard", () => {
     ).toBe(100_000_000);
   });
 
+  it("covers observed oversized resumed-session token totals from long-tail timer runs", () => {
+    const guard = resolveTasklessTimerSessionGuardMaxRawInputTokens(
+      buildAgent("codex_local"),
+      {
+        wakeReason: "heartbeat_timer",
+        wakeSource: "timer",
+      },
+    );
+
+    expect(guard).toBe(100_000_000);
+    expect(177_274_235).toBeGreaterThanOrEqual(guard);
+    expect(427_406_368).toBeGreaterThanOrEqual(guard);
+  });
+
   it("respects explicit guard overrides and disablement", () => {
     expect(
       resolveTasklessTimerSessionGuardMaxRawInputTokens(
